@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- New: read-only file system access for data discs (`usb/atapi_fs.h`): ISO 9660 with Joliet and Rock Ridge names,
+  and UDF 1.02 - 2.60 (physical, sparable and metadata partitions). Mount (by default the last data session),
+  `stat`, directory listing, file reads straight into the caller's buffer, `atapi_fs_map()` for the disc address of
+  a file offset, and an optional ESP-IDF VFS mount. The component now requires `vfs` (privately).
+
 ## 0.1.4
 
 - Multi-session discs (Enhanced CD / CD-Extra): `atapi_toc_track_length()` included the gap before the next

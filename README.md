@@ -32,6 +32,11 @@ problem. Avoid power banks: many short the USB data lines to signal fast chargin
 | [src/atapi_host.c](src/atapi_host.c) | USB Host client, device install, descriptor parsing, Bulk-Only Transport, error recovery |
 | [src/atapi_mmc.c](src/atapi_mmc.c) | MMC commands with auto REQUEST SENSE: TUR, wait ready, GESN, READ TOC, READ CD, READ(10), SET CD SPEED, SET STREAMING, MODE SENSE page 2Ah (speed), START STOP UNIT, PREVENT ALLOW |
 | [src/atapi_cdtext.c](src/atapi_cdtext.c) | CD-TEXT (READ TOC format 0101b) pack parser |
+| [include/usb/atapi_fs.h](include/usb/atapi_fs.h) | File system API (ISO 9660 / UDF, read-only) |
+| [src/atapi_fs.c](src/atapi_fs.c) | Mount, path lookup, directory listing cache, file reads |
+| [src/atapi_fs_iso9660.c](src/atapi_fs_iso9660.c) | ISO 9660 with Joliet and Rock Ridge names |
+| [src/atapi_fs_udf.c](src/atapi_fs_udf.c) | UDF 1.02 - 2.60 |
+| [src/atapi_fs_vfs.c](src/atapi_fs_vfs.c) | ESP-IDF VFS binding (`fopen`, `opendir`, `stat` ...) |
 
 ## Usage
 
@@ -65,6 +70,39 @@ if (atapi_host_wait_ready(dev, 30000) == ESP_OK) {
 ```
 
 Every command function is thread-safe: calls are serialized per device with a mutex.
+
+### Data discs: files
+
+`usb/atapi_fs.h` reads the file system of a CD, DVD or BD: ISO 9660 (with Joliet or Rock Ridge names, preferred
+in that order: Rock Ridge, Joliet, plain) and UDF 1.02 - 2.60 (DVD-Video, BD, discs burned with UDF). With the default
+config, UDF is used if the disc has it, otherwise ISO 9660, and the file system is looked for in the last data
+track, so multi-session discs and the data session of an Enhanced CD work.
+
+```c
+atapi_fs_handle_t fs;
+if (atapi_fs_mount(dev, NULL, &fs) == ESP_OK) {          // disc must be ready
+    atapi_fs_dir_t *dir;
+    atapi_fs_stat_t st;
+    atapi_fs_opendir(fs, "/VIDEO_TS", &dir);             // names match without regard to ASCII case
+    while (atapi_fs_readdir(dir, &st) == ESP_OK) {
+        printf("%s %llu
+", st.name, st.size);           // UTF-8
+    }
+    atapi_fs_closedir(dir);
+
+    atapi_fs_file_t *f;
+    atapi_fs_open(fs, "/VIDEO_TS/VTS_01_1.VOB", &f);
+    atapi_fs_read(f, buf, len, &n);                      // whole sectors go straight into buf
+    atapi_fs_map(f, offset, &lba, &run);                 // or read sectors yourself with atapi_host_read_data()
+    atapi_fs_close(f);
+
+    atapi_fs_vfs_register(fs, "/cd", 4);                 // optional: fopen("/cd/README.TXT", "r") ...
+    atapi_fs_unmount(fs);                                // also unregisters the VFS
+}
+```
+
+Directory listings are kept in a small cache (4 directories) and, like all buffers of the file system code, in
+PSRAM when there is some. The VFS uses 32-bit `off_t`: files of 2 GB or more need the direct API.
 
 ### Errors
 
@@ -145,6 +183,9 @@ drive (or of VBUS, if the board can switch it) helps then.
   characters in ISO 8859-1). MS-JIS / double-byte text is passed through raw. CRC is not checked.
 - READ CD does not request C2 error pointers or sub-channel data.
 - No support for suspend/resume events.
+- File system: read-only. No UDF virtual partitions (VAT: incrementally written, unclosed CD-R/DVD-R) and no UDF
+  sparing table remapping (sparable partitions are read as physical, fine for discs without remapped packets). ISO 9660
+  directories relocated by Rock Ridge (trees deeper than 8 levels) are not shown. No ISO 9660 interleaved files.
 
 ## License
 
