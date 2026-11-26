@@ -128,9 +128,10 @@ static esp_err_t parse_endpoints(atapi_device_t *dev, const usb_config_desc_t *c
             dev->mps_in = USB_EP_DESC_GET_MPS(ep);
         } else {
             dev->ep_out = ep->bEndpointAddress;
+            dev->mps_out = USB_EP_DESC_GET_MPS(ep);
         }
     }
-    ESP_RETURN_ON_FALSE(dev->ep_in && dev->ep_out && dev->mps_in, ESP_ERR_NOT_SUPPORTED, TAG,
+    ESP_RETURN_ON_FALSE(dev->ep_in && dev->ep_out && dev->mps_in && dev->mps_out, ESP_ERR_NOT_SUPPORTED, TAG,
                         "Bulk endpoints not found");
     return ESP_OK;
 }
@@ -221,6 +222,16 @@ static esp_err_t bulk_xfer(atapi_device_t *dev, bool in, void *data, size_t len,
     }
 
     esp_err_t err = status_to_err(submit_and_wait(dev, xfer, false));
+    if (err == ESP_OK) {
+        /* Packets the transfer took, each one flipping the endpoint's data toggle. IN: the host stops at a short
+         * (or zero-length) packet, or when the rounded-up buffer is full. OUT: no zero-length packet is added. */
+        size_t n = xfer->actual_num_bytes;
+        if (in) {
+            dev->pkts_in += n / dev->mps_in + (n < xfer_len ? 1 : 0);
+        } else {
+            dev->pkts_out += n ? (n + dev->mps_out - 1) / dev->mps_out : 1;
+        }
+    }
     if (err == ESP_OK && in) {
         size_t n = MIN((size_t)xfer->actual_num_bytes, len);
         memcpy(data, xfer->data_buffer, n);
@@ -280,6 +291,7 @@ static esp_err_t clear_halt(atapi_device_t *dev)
     if (claim_err == ESP_OK) {
         claim_err = usb_host_interface_claim(s_driver->client_hdl, dev->dev_hdl, dev->iface_num, dev->alt_setting);
     }
+    dev->pkts_in = dev->pkts_out = 0;   /* new pipes at DATA0, and the device was cleared to DATA0 */
     if (claim_err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to re-claim interface: %s", esp_err_to_name(claim_err));
         return claim_err;
@@ -632,6 +644,35 @@ static esp_err_t do_inquiry(atapi_device_t *dev)
     return ESP_OK;
 }
 
+/**
+ * Leave the device's bulk endpoints at DATA0, for the driver that claims the interface next.
+ *
+ * Releasing the interface frees the host pipes, and the next driver's pipes start at DATA0, but the device's
+ * toggles have moved on with every packet: one at an odd count drops that driver's first CBW as a duplicate (it is
+ * ACKed and ignored), and the command times out. CLEAR_FEATURE(ENDPOINT_HALT) is meant to reset them, but devices
+ * may ignore it on an endpoint that isn't halted (a USB stick did). So more short commands are sent until both
+ * endpoints have moved an even number of packets: INQUIRY takes one OUT packet and two IN packets, TEST UNIT READY
+ * one of each.
+ */
+static void restore_toggles(atapi_device_t *dev)
+{
+    for (int i = 0; i < 3 && ((dev->pkts_in | dev->pkts_out) & 1); i++) {
+        uint8_t resp[36];
+        esp_err_t err;
+        if ((dev->pkts_out & 1) && !(dev->pkts_in & 1)) {
+            const uint8_t inquiry[6] = {0x12, 0, 0, 0, sizeof(resp), 0};
+            err = atapi_bot_command(dev, inquiry, sizeof(inquiry), resp, sizeof(resp), true, 3000, NULL);
+        } else {
+            const uint8_t tur[6] = {0};
+            err = atapi_bot_command(dev, tur, sizeof(tur), NULL, 0, false, 3000, NULL);
+        }
+        if (err != ESP_OK && err != ESP_ERR_ATAPI_CHECK_CONDITION) {
+            ESP_LOGW(TAG, "Could not restore the data toggles: %s", esp_err_to_name(err));
+            return;
+        }
+    }
+}
+
 static void free_device(atapi_device_t *dev, bool claimed)
 {
     portENTER_CRITICAL(&s_lock);
@@ -718,8 +759,14 @@ esp_err_t atapi_host_install_device(uint8_t usb_address, atapi_host_device_handl
     ESP_GOTO_ON_ERROR(do_inquiry(dev), fail, TAG, "inquiry");
     ESP_LOGI(TAG, "INQUIRY: '%s' '%s' rev '%s', type 0x%02x%s", dev->info.vendor, dev->info.product,
              dev->info.revision, dev->info.peripheral_type, dev->info.removable ? ", removable" : "");
-    ESP_GOTO_ON_FALSE(dev->info.peripheral_type == ATAPI_PERIPHERAL_TYPE_CDROM, ESP_ERR_NOT_SUPPORTED, fail, TAG,
-                      "Not an optical drive (peripheral type 0x%02x)", dev->info.peripheral_type);
+    if (dev->info.peripheral_type != ATAPI_PERIPHERAL_TYPE_CDROM) {
+        /* An expected answer when an application offers every Bulk-Only device to this driver first (a USB stick,
+         * a card reader): not an error. */
+        ESP_LOGI(TAG, "Not an optical drive (peripheral type 0x%02x)", dev->info.peripheral_type);
+        restore_toggles(dev);   /* leave it as it was found, for the driver that takes it next */
+        ret = ESP_ERR_NOT_SUPPORTED;
+        goto fail;
+    }
 
     *handle = dev;
     return ESP_OK;

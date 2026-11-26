@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.1
+
+- `atapi_host_install_device()` on a device that isn't an optical drive (a USB stick, a card reader) left its bulk
+  endpoints' data toggles where the INQUIRY had moved them. The next driver to claim the interface (e.g.
+  `usb_host_msc`) starts its pipes at DATA0, so the device dropped its first command as a duplicate and the command
+  timed out. The driver now counts the packets on each bulk endpoint and, before turning a device down, sends short
+  commands (INQUIRY, TEST UNIT READY) until both have moved an even number of packets since the pipes were
+  allocated. CLEAR_FEATURE(ENDPOINT_HALT) would be the standard way, but a USB stick ignored it on an endpoint that
+  wasn't halted.
+- That rejection is logged at info level instead of as an error: it is the expected answer when an application
+  offers every Bulk-Only device to this driver first.
+
 ## 0.2.0
 
 - New: read-only file system access for data discs (`usb/atapi_fs.h`): ISO 9660 with Joliet and Rock Ridge names,

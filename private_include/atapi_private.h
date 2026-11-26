@@ -47,6 +47,9 @@ typedef struct atapi_host_device {
     uint8_t ep_in;
     uint8_t ep_out;
     uint16_t mps_in;
+    uint16_t mps_out;
+    uint32_t pkts_in;                /* Bulk packets moved since both sides were last at DATA0 (pipe allocated): */
+    uint32_t pkts_out;               /* their parity is the device's data toggle (see restore_toggles()) */
     uint32_t tag;
     atapi_sense_t last_sense;
     atapi_host_device_info_t info;

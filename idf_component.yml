@@ -1,4 +1,4 @@
-version: "0.2.0"
+version: "0.2.1"
 description: USB Host driver for CD/DVD drives behind USB mass storage bridges (BOT + SCSI MMC) - CD-DA audio, TOC, CD-TEXT, ISO 9660 / UDF files, tray control
 url: https://github.com/kilrah/esp_usb_host_atapi
 repository: https://github.com/kilrah/esp_usb_host_atapi.git
