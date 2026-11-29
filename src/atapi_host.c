@@ -72,6 +72,7 @@ typedef struct {
     volatile bool end_client_event_handling;
     bool event_handling_started;
     STAILQ_HEAD(devices, atapi_host_device) devices;
+    STAILQ_HEAD(parked, atapi_host_device) parked; /* uninstalled with a transfer still pending, see free_device() */
 } atapi_driver_t;
 
 static atapi_driver_t *s_driver;
@@ -144,6 +145,11 @@ static void transfer_cb(usb_transfer_t *xfer)
 {
     atapi_device_t *dev = (atapi_device_t *)xfer->context;
     xSemaphoreGive(dev->transfer_done);
+    /* While set, nothing new is submitted: this is the lost transfer coming back. Cleared after the give: once
+     * free_device() / reap_parked() see it clear, the semaphore is no longer used here and can be deleted. */
+    portENTER_CRITICAL(&s_lock);
+    dev->xfer_lost = false;
+    portEXIT_CRITICAL(&s_lock);
 }
 
 #define CANCEL_WAIT_MS 2000
@@ -176,7 +182,14 @@ static usb_transfer_status_t submit_and_wait(atapi_device_t *dev, usb_transfer_t
             ESP_LOGE(TAG, "Transfer on EP 0x%02x could not be cancelled (halt %s, flush %s, clear %s); "
                      "device unusable until reconnected", xfer->bEndpointAddress, esp_err_to_name(h),
                      esp_err_to_name(f), esp_err_to_name(c));
+            portENTER_CRITICAL(&s_lock);
             dev->xfer_lost = true;
+            portEXIT_CRITICAL(&s_lock);
+            /* Came back between the timeout and setting the flag? Then the semaphore is given: not lost */
+            if (xSemaphoreTake(dev->transfer_done, 0) == pdTRUE) {
+                dev->xfer_lost = false;
+                return USB_TRANSFER_STATUS_TIMED_OUT;
+            }
             return USB_TRANSFER_STATUS_ERROR;
         }
         return USB_TRANSFER_STATUS_TIMED_OUT;
@@ -454,6 +467,8 @@ static bool device_has_bot_interface(uint8_t address)
     return found;
 }
 
+static void reap_parked(void);
+
 static atapi_device_t *find_device(usb_device_handle_t dev_hdl)
 {
     atapi_device_t *it, *found = NULL;
@@ -503,6 +518,7 @@ esp_err_t atapi_host_handle_events(TickType_t timeout)
     ESP_RETURN_ON_FALSE(s_driver, ESP_ERR_INVALID_STATE, TAG, "not installed");
     s_driver->event_handling_started = true;
     esp_err_t ret = usb_host_client_handle_events(s_driver->client_hdl, timeout);
+    reap_parked(); /* outside the callbacks, after transfer_cb() ran */
     if (s_driver->end_client_event_handling) {
         xSemaphoreGive(s_driver->all_events_handled);
         return ESP_FAIL;
@@ -545,6 +561,7 @@ esp_err_t atapi_host_install(const atapi_host_driver_config_t *config)
     drv->user_cb = config->callback;
     drv->user_arg = config->callback_arg;
     STAILQ_INIT(&drv->devices);
+    STAILQ_INIT(&drv->parked);
     drv->all_events_handled = xSemaphoreCreateBinary();
     ESP_GOTO_ON_FALSE(drv->all_events_handled, ESP_ERR_NO_MEM, fail, TAG, "");
 
@@ -582,7 +599,8 @@ fail:
 esp_err_t atapi_host_uninstall(void)
 {
     portENTER_CRITICAL(&s_lock);
-    if (!s_driver || s_driver->end_client_event_handling || !STAILQ_EMPTY(&s_driver->devices)) {
+    if (!s_driver || s_driver->end_client_event_handling || !STAILQ_EMPTY(&s_driver->devices) ||
+            !STAILQ_EMPTY(&s_driver->parked)) { /* a parked device is still open: deregistering would fail */
         portEXIT_CRITICAL(&s_lock);
         return ESP_ERR_INVALID_STATE;
     }
@@ -673,26 +691,11 @@ static void restore_toggles(atapi_device_t *dev)
     }
 }
 
-static void free_device(atapi_device_t *dev, bool claimed)
+/** Close the device and free its context: no transfer may be pending any more */
+static void destroy_device(atapi_device_t *dev)
 {
-    portENTER_CRITICAL(&s_lock);
-    STAILQ_REMOVE(&s_driver->devices, dev, atapi_host_device, tailq_entry);
-    portEXIT_CRITICAL(&s_lock);
-
-    if (claimed) {
-        usb_host_interface_release(s_driver->client_hdl, dev->dev_hdl, dev->iface_num);
-    }
-    if (dev->xfer_lost && xSemaphoreTake(dev->transfer_done, pdMS_TO_TICKS(CANCEL_WAIT_MS)) == pdTRUE) {
-        dev->xfer_lost = false; /* completed after all (typically with NO_DEVICE once unplugged) */
-    }
     if (dev->dev_hdl) {
         usb_host_device_close(s_driver->client_hdl, dev->dev_hdl);
-    }
-    if (dev->xfer_lost) {
-        /* The stack still owns a transfer and will call transfer_cb(dev) when the device goes away: keep the
-         * device struct, its transfers and semaphores alive (a few hundred bytes, leaked until reboot). */
-        ESP_LOGW(TAG, "Device %d freed with a transfer still pending; leaking its context", dev->usb_address);
-        return;
     }
     if (dev->bulk_xfer) {
         usb_host_transfer_free(dev->bulk_xfer);
@@ -707,6 +710,60 @@ static void free_device(atapi_device_t *dev, bool claimed)
         vSemaphoreDelete(dev->lock);
     }
     free(dev);
+}
+
+static void free_device(atapi_device_t *dev, bool claimed)
+{
+    portENTER_CRITICAL(&s_lock);
+    STAILQ_REMOVE(&s_driver->devices, dev, atapi_host_device, tailq_entry);
+    portEXIT_CRITICAL(&s_lock);
+
+    if (claimed) {
+        usb_host_interface_release(s_driver->client_hdl, dev->dev_hdl, dev->iface_num);
+    }
+    if (dev->xfer_lost && xSemaphoreTake(dev->transfer_done, pdMS_TO_TICKS(CANCEL_WAIT_MS)) == pdTRUE) {
+        dev->xfer_lost = false; /* completed after all (typically with NO_DEVICE once unplugged) */
+    }
+    /* The stack still owns a transfer (a wedged drive's INQUIRY on EP0, seen with a TSSTcorp SH-S182M after an ESP
+     * restart). Closing the device now trips an assert in IDF's usbh_dev_close() (control transfers in flight), and
+     * transfer_cb(dev) will still be called: park it, still open, until that transfer comes back (when the drive is
+     * unplugged or power-cycled, with NO_DEVICE), then atapi_host_handle_events() closes and frees it. */
+    portENTER_CRITICAL(&s_lock);
+    bool park = dev->xfer_lost;
+    if (park) {
+        STAILQ_INSERT_TAIL(&s_driver->parked, dev, tailq_entry);
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (park) {
+        ESP_LOGW(TAG, "Device %d has a transfer still pending: closed once the stack returns it",
+                 dev->usb_address);
+        return;
+    }
+    destroy_device(dev);
+}
+
+/** Event task: close the parked devices whose lost transfer came back (see free_device()) */
+static void reap_parked(void)
+{
+    for (;;) {
+        atapi_device_t *it, *dev = NULL;
+        portENTER_CRITICAL(&s_lock);
+        STAILQ_FOREACH(it, &s_driver->parked, tailq_entry) {
+            if (!it->xfer_lost) {
+                dev = it;
+                break;
+            }
+        }
+        if (dev) {
+            STAILQ_REMOVE(&s_driver->parked, dev, atapi_host_device, tailq_entry);
+        }
+        portEXIT_CRITICAL(&s_lock);
+        if (!dev) {
+            return;
+        }
+        ESP_LOGI(TAG, "Device %d: pending transfer returned, device closed", dev->usb_address);
+        destroy_device(dev);
+    }
 }
 
 esp_err_t atapi_host_install_device(uint8_t usb_address, atapi_host_device_handle_t *handle)

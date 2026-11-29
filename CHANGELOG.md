@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.2
+
+- A drive that hung at connection (INQUIRY timed out and the control transfer of the reset recovery couldn't be
+  cancelled; a TSSTcorp SH-S182M behind a JMicron bridge after an ESP restart) crashed the ESP:
+  `atapi_host_install_device()` closed the USB device while that transfer was still in flight, and IDF's
+  `usbh_dev_close()` asserts on that. Such a device (also on `atapi_host_uninstall_device()`) is now kept open,
+  and `atapi_host_handle_events()` closes and frees it once the stack returns the transfer, when the drive is
+  unplugged or power-cycled. Before, the uninstall path leaked the device context for good.
+  `atapi_host_uninstall()` returns `ESP_ERR_INVALID_STATE` while such a device is still open.
+
 ## 0.2.1
 
 - `atapi_host_install_device()` on a device that isn't an optical drive (a USB stick, a card reader) left its bulk

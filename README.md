@@ -173,7 +173,10 @@ The stock `usb_host_msc` driver has the same latent bug. It may be worth reporti
 If a timed-out transfer can't be cancelled (the ESP USB Host library can't halt or flush EP0, so a hung control
 transfer never completes), the device is marked unusable: further commands fail at once with
 `ESP_ERR_ATAPI_TRANSPORT` and `install_device` returns an error instead of blocking. Only a power cycle of the
-drive (or of VBUS, if the board can switch it) helps then.
+drive (or of VBUS, if the board can switch it) helps then. Such a device stays open after it is uninstalled (or
+after `install_device` failed): the stack still owns the transfer, and IDF asserts when a device is closed with a
+control transfer in flight. It is closed and freed by `atapi_host_handle_events()` once the transfer comes back,
+which happens when the drive is unplugged or power-cycled.
 
 ## Limitations / TODO
 
