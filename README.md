@@ -144,7 +144,7 @@ PSRAM when there is some. The VFS uses 32-bit `off_t`: files of 2 GB or more nee
   The gap up to the next session (11400 sectors after session 1) has no readable sectors: READ CD fails there
   with ILLEGAL REQUEST 64/00. Without a usable full TOC, those 11400 sectors are assumed.
   If the bus delivers a different byte count than the CSW residue implies, `atapi_host` logs a warning.
-- **Timeouts:** CBW 5 s, normal commands 10 s, TOC/reads/eject 30 s. INQUIRY at install retries every
+- **Timeouts:** CBW 5 s, normal commands 10 s, TOC/CD-TEXT/reads/eject 30 s. INQUIRY at install retries every
   3 s for up to ~60 s, because the bridge may not answer while the drive is busy.
 
 ### Data toggle workaround (important)
@@ -155,8 +155,12 @@ library (`espressif/usb` 1.6.0, `hcd_dwc.c`) does **not** reset the host channel
 After a clear, host and device were out of sync about half the time. The host then silently dropped
 every IN packet as a duplicate, so every following CSW timed out and Reset Recovery could never fix it.
 
-The fix is in `clear_halt()` in `atapi_host.c`. It always clears **both** bulk endpoints on the device,
-then **releases and re-claims the interface**, which re-allocates the host pipes at DATA0.
+The fix is in `clear_halt_ep()` / `sync_ep_out_toggle()` in `atapi_host.c`. On a data or CSW STALL, it clears
+**only the stalled endpoint** on the device (per USB BOT 6.7.2.3 / 6.7.3.3 — clearing a non-stalled EP OUT
+mid-command before reading the CSW hangs EP0 permanently on stricter bridges such as `1c6b:a222`), then
+**releases and re-claims the interface** so the host pipes start at DATA0. Once the CSW completes, if EP IN
+was cleared and `pkts_out` is odd, it sends `CLEAR_FEATURE(ENDPOINT_HALT)` to EP OUT to bring the device's
+EP OUT toggle back to DATA0 as well.
 To test it, issue several READ CD commands beyond the lead-out in a row (each one stalls the data phase).
 Normal reads afterwards must still succeed.
 
@@ -169,6 +173,8 @@ The stock `usb_host_msc` driver has the same latent bug. It may be worth reporti
 | JMicron 152d:2338, USB-IDE | JLMS XJ-HD165H (DVD-ROM) | Works well; honours SET CD SPEED. Needed the exact allocation lengths (above) |
 | JMicron 152d:2338, USB-IDE | TSSTcorp SH-S182M (DVD writer) | Works, but reads audio at full speed whatever the speed commands say, and wedges after a USB re-enumeration without power cycle (host reset); see below |
 | (built in) | HP USB laptop drive | Works; can't close its own tray |
+| Initio 13fd:0840, USB-SATA | HL-DT-ST DVDRAM GUE0N (rev 1.00) | Works on ESP32-S3 (CD-R and CD-RW); scanning CD-TEXT on CD-RW can take >10 s |
+| 1c6b:a222 (built in) | slimtype eTDU108 (rev SL06, USB DVD-ROM) | Works on ESP32-S3 (CD-R and CD-RW); hangs EP0 if `CLEAR_FEATURE(ENDPOINT_HALT)` is sent to non-stalled EP OUT before reading the CSW |
 
 If a timed-out transfer can't be cancelled (the ESP USB Host library can't halt or flush EP0, so a hung control
 transfer never completes), the device is marked unusable: further commands fail at once with
