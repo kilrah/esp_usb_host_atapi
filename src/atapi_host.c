@@ -281,35 +281,64 @@ static esp_err_t clear_feature_halt(atapi_device_t *dev, uint8_t ep)
 }
 
 /**
- * Clear halt on both bulk endpoints and resynchronize data toggles.
+ * Re-claim the USB interface so ESP-IDF re-allocates both bulk host pipes at DATA0.
  *
  * CLEAR_FEATURE(ENDPOINT_HALT) resets the device's data toggle to DATA0, but the
  * ESP USB host keeps the channel's toggle (it is only reset when a pipe is
  * allocated). A mismatch makes the host silently drop every IN packet, so all
- * following CSWs time out. Re-claiming the interface re-allocates the pipes with
- * DATA0. Since that resets both host pipes, both device endpoints are cleared too.
+ * following CSWs time out.
  */
-static esp_err_t clear_halt(atapi_device_t *dev)
+static esp_err_t reclaim_interface(atapi_device_t *dev)
 {
-    const uint8_t eps[2] = {dev->ep_in, dev->ep_out};
-    for (int i = 0; i < 2; i++) {
-        usb_host_endpoint_halt(dev->dev_hdl, eps[i]);
-        usb_host_endpoint_flush(dev->dev_hdl, eps[i]);
-        usb_host_endpoint_clear(dev->dev_hdl, eps[i]);
-    }
-    esp_err_t err = clear_feature_halt(dev, dev->ep_in);
-    esp_err_t err2 = clear_feature_halt(dev, dev->ep_out);
-
     esp_err_t claim_err = usb_host_interface_release(s_driver->client_hdl, dev->dev_hdl, dev->iface_num);
     if (claim_err == ESP_OK) {
         claim_err = usb_host_interface_claim(s_driver->client_hdl, dev->dev_hdl, dev->iface_num, dev->alt_setting);
     }
-    dev->pkts_in = dev->pkts_out = 0;   /* new pipes at DATA0, and the device was cleared to DATA0 */
     if (claim_err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to re-claim interface: %s", esp_err_to_name(claim_err));
-        return claim_err;
     }
-    return err != ESP_OK ? err : err2;
+    return claim_err;
+}
+
+/**
+ * Clear halt on a single stalled bulk endpoint (per USB BOT spec 6.7.2.3 / 6.7.3.3).
+ *
+ * Clearing the other (non-stalled) endpoint mid-command before reading the CSW hangs EP0 on
+ * some USB-ATAPI bridges. Only the stalled endpoint is cleared here; if ep_in was cleared,
+ * reclaim_interface() also resets the host ep_out pipe to DATA0, so sync_ep_out_toggle()
+ * resynchronizes the device's ep_out toggle after the CSW finishes.
+ */
+static esp_err_t clear_halt_ep(atapi_device_t *dev, uint8_t ep)
+{
+    usb_host_endpoint_halt(dev->dev_hdl, ep);
+    usb_host_endpoint_flush(dev->dev_hdl, ep);
+    usb_host_endpoint_clear(dev->dev_hdl, ep);
+
+    esp_err_t err = clear_feature_halt(dev, ep);
+    esp_err_t claim_err = reclaim_interface(dev);
+    if (ep == dev->ep_in) {
+        dev->pkts_in = 0;  /* host and device ep_in are both at DATA0; pkts_out still tracks device ep_out */
+    } else {
+        dev->pkts_out = 0; /* host and device ep_out are both at DATA0 */
+    }
+    return claim_err != ESP_OK ? claim_err : err;
+}
+
+/**
+ * Resynchronize the device's ep_out data toggle with the host (which reclaim_interface()
+ * reset to DATA0). Called only after the CSW completes, when the BOT bridge is idle.
+ */
+static esp_err_t sync_ep_out_toggle(atapi_device_t *dev)
+{
+    esp_err_t err = ESP_OK;
+    if (dev->pkts_out & 1) {
+        ESP_LOGD(TAG, "Syncing EP OUT 0x%02x toggle to DATA0 (after CSW)", dev->ep_out);
+        err = clear_feature_halt(dev, dev->ep_out);
+    }
+    if (err == ESP_OK) {
+        dev->pkts_out = 0;
+    }
+    return err;
 }
 
 /** BOT 5.3.4 Reset Recovery */
@@ -325,7 +354,17 @@ static esp_err_t reset_recovery(atapi_device_t *dev)
         .wLength = 0,
     };
     esp_err_t err = control_xfer(dev, &setup);
-    clear_halt(dev);
+    vTaskDelay(pdMS_TO_TICKS(100)); /* let the bridge/drive settle after Bulk-Only Reset */
+    const uint8_t eps[2] = {dev->ep_in, dev->ep_out};
+    for (int i = 0; i < 2; i++) {
+        usb_host_endpoint_halt(dev->dev_hdl, eps[i]);
+        usb_host_endpoint_flush(dev->dev_hdl, eps[i]);
+        usb_host_endpoint_clear(dev->dev_hdl, eps[i]);
+    }
+    clear_feature_halt(dev, dev->ep_in);
+    clear_feature_halt(dev, dev->ep_out);
+    reclaim_interface(dev);
+    dev->pkts_in = dev->pkts_out = 0;
     return err;
 }
 
@@ -371,13 +410,17 @@ esp_err_t atapi_bot_command(atapi_device_t *dev, const uint8_t *cdb, size_t cdb_
         return err == ESP_ERR_INVALID_STATE ? err : ESP_ERR_ATAPI_TRANSPORT;
     }
 
-    /* 2. Data transport. A STALL here is legal: clear it and go on to the status phase. */
+    /* 2. Data transport. A STALL here is legal: clear only the stalled endpoint and go on to the status phase. */
     size_t transferred = 0;
+    bool ep_in_cleared = false;
     if (data_len) {
         err = bulk_xfer(dev, data_in, data, data_len, timeout_ms, &transferred);
         if (err == ESP_ERR_ATAPI_STALL) {
-            ESP_LOGD(TAG, "Data phase stalled");
-            clear_halt(dev);
+            ESP_LOGD(TAG, "Data phase stalled (%s)", data_in ? "IN" : "OUT");
+            clear_halt_ep(dev, data_in ? dev->ep_in : dev->ep_out);
+            if (data_in) {
+                ep_in_cleared = true;
+            }
         } else if (err != ESP_OK) {
             ESP_LOGD(TAG, "Data phase failed: %s", esp_err_to_name(err));
             if (err != ESP_ERR_INVALID_STATE) {
@@ -387,12 +430,14 @@ esp_err_t atapi_bot_command(atapi_device_t *dev, const uint8_t *cdb, size_t cdb_
         }
     }
 
-    /* 3. Status transport (retry once after clearing a stall) */
+    /* 3. Status transport (retry once after clearing a stall on EP IN) */
     bot_csw_t csw = {0};
     size_t csw_len = 0;
     err = bulk_xfer(dev, true, &csw, CSW_SIZE, timeout_ms, &csw_len);
     if (err == ESP_ERR_ATAPI_STALL) {
-        clear_halt(dev);
+        ESP_LOGD(TAG, "CSW stalled");
+        clear_halt_ep(dev, dev->ep_in);
+        ep_in_cleared = true;
         err = bulk_xfer(dev, true, &csw, CSW_SIZE, timeout_ms, &csw_len);
     }
     if (err != ESP_OK) {
@@ -408,6 +453,11 @@ esp_err_t atapi_bot_command(atapi_device_t *dev, const uint8_t *cdb, size_t cdb_
                  (unsigned)csw_len, csw.signature, csw.tag, cbw.tag);
         reset_recovery(dev);
         return ESP_ERR_ATAPI_TRANSPORT;
+    }
+
+    if (ep_in_cleared && csw.status != CSW_STATUS_PHASE_ERROR) {
+        /* Now that the BOT command is finished, bring device EP OUT toggle back to DATA0 if needed */
+        sync_ep_out_toggle(dev);
     }
 
     if (data_len && data_in && transferred != data_len - MIN(csw.residue, data_len)) {

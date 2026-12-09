@@ -97,12 +97,13 @@ esp_err_t atapi_host_read_cd_text(atapi_host_device_handle_t handle, atapi_cd_te
     ESP_RETURN_ON_FALSE(handle && cdtext, ESP_ERR_INVALID_ARG, TAG, "");
     memset(cdtext, 0, sizeof(*cdtext));
 
-    /* 1. Header only, to learn the size */
+    /* 1. Header only, to learn the size. Reading CD-TEXT scans R-W subchannels in the lead-in, which can take
+     *    >10 s on low-reflectivity CD-RW discs, so use the long timeout. */
     uint8_t cdb[10] = {0x43, 0x00, 0x05 /* CD-TEXT */};
     uint8_t hdr[4] = {0};
     size_t len = 0;
     cdb[8] = sizeof(hdr);
-    esp_err_t err = atapi_host_execute_cdb(handle, cdb, sizeof(cdb), hdr, sizeof(hdr), true, 0, &len);
+    esp_err_t err = atapi_host_execute_cdb(handle, cdb, sizeof(cdb), hdr, sizeof(hdr), true, ATAPI_TIMEOUT_LONG_MS, &len);
     if (err == ESP_ERR_ATAPI_CHECK_CONDITION) {
         return ESP_ERR_NOT_FOUND; /* typically ILLEGAL REQUEST: no CD-TEXT on this disc */
     }
@@ -118,7 +119,7 @@ esp_err_t atapi_host_read_cd_text(atapi_host_device_handle_t handle, atapi_cd_te
     ESP_RETURN_ON_FALSE(buf, ESP_ERR_NO_MEM, TAG, "");
     cdb[7] = total >> 8;
     cdb[8] = total;
-    err = atapi_host_execute_cdb(handle, cdb, sizeof(cdb), buf, total, true, 0, &len);
+    err = atapi_host_execute_cdb(handle, cdb, sizeof(cdb), buf, total, true, ATAPI_TIMEOUT_LONG_MS, &len);
     if (err != ESP_OK) {
         free(buf);
         return err == ESP_ERR_ATAPI_CHECK_CONDITION ? ESP_ERR_NOT_FOUND : err;
